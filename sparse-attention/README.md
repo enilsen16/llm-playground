@@ -56,7 +56,7 @@ The same 30M-parameter model, trained for 1500 steps (98M tokens) on one PG-19 s
 |---|---|
 | Dense (reads all earlier tokens) | 4.287 |
 | MoBA (top-8 of 64-token blocks, 512 tokens read per query) | 4.254 |
-| Sliding window (the 8 most recent 64-token blocks, 512 tokens) | **4.227** |
+| Sliding window (the 8 most recent 64-token blocks, 512 tokens) | 4.227 |
 
 The sliding window uses the same kernel and reads the same number of tokens as MoBA. Only the choice of blocks is different. The order window, MoBA, dense was the same at every checkpoint and at every position in the text, also in the first 128 tokens, where all three models see the same context:
 
@@ -67,7 +67,9 @@ The sliding window uses the same kernel and reads the same number of tokens as M
 | 1K–2K | 3.947 | 3.921 | 3.891 |
 | 4K–8K | 4.172 | 4.141 | 4.110 |
 
-So the gaps are not long-context effects. At this size, the less a model reads far back, the better it does: the nearest text holds almost all the signal, and attention to distant text is mostly noise. MoBA's picks add nothing over the most recent blocks. They replace nearby blocks with distant ones, which costs a little. Passkey retrieval is 0% for all three. At this size, the test shows that MoBA costs no quality against dense. It cannot show that the picks help on real text. For that, see the needle demo.
+The gaps are small: 0.027 between MoBA and the window, and 0.06 between dense and the window. For models of this size, a second training run with a different seed often moves the final loss by about 0.01 to 0.03. Each model trained only once, so the three results are a tie within run-to-run noise. The order is consistent, but it could come from one lucky or unlucky run. A second seed would show if it holds.
+
+The results support two conclusions. First, reading 512 of 8K tokens cost no quality against dense. Second, MoBA's picks gave no measurable benefit over the most recent blocks, so the run could not test the block selection. The gaps are also not long-context effects, because they are the same in the first 128 tokens. Passkey retrieval is 0% for all three. To see the picks help, see the needle demo.
 
 ### Needle demo
 
@@ -109,8 +111,8 @@ The last layer picked the block with the pair only 26% of the time, which is wor
 
 1. **The cost of attention is the bottleneck for long context.** If you double the text, dense attention does four times the work.
 2. **The idea is simple, but a fast kernel is difficult.** The paper's gate, where each token picks its own blocks, made a tiled GPU kernel compute almost every tile. Speed came only when each block shared one choice. This fork scores that choice with the previous block's mean query, so nothing sees the future.
-3. **The speed-up is real, also on a laptop, and it costs no quality.** At 8K, MoBA was 1.7× faster than dense per training step, and it trained at 32K, where dense could not run. On PG-19 books, MoBA matched dense (val loss 4.254 against 4.287) while it read 1/16 of the context. A plain sliding window with the same budget did better still (4.227).
-4. **A test shows only what it puts at stake.** In the PG-19 run, neither model used more than about 512 tokens of context, and MoBA reads 512 tokens. So the skipped text cost nothing, and the run could not test the block selection. The sliding-window baseline confirmed this: it beat both. A good test needs a task where reading the wrong text fails, and a baseline that shows the failure, such as a sliding window with the same budget.
+3. **The speed-up is real, also on a laptop, and it costs no quality.** At 8K, MoBA was 1.7× faster than dense per training step, and it trained at 32K, where dense could not run. On PG-19 books, MoBA matched dense (val loss 4.254 against 4.287) while it read 1/16 of the context. A plain sliding window with the same budget was as good (4.227, a tie within run-to-run noise).
+4. **A test shows only what it puts at stake.** In the PG-19 run, neither model used more than about 512 tokens of context, and MoBA reads 512 tokens. So the skipped text cost nothing, and the run could not test the block selection. The sliding-window baseline confirmed this: it was as good as both. A good test needs a task where reading the wrong text fails, and a baseline that shows the failure, such as a sliding window with the same budget.
 5. **The selection works.** In the needle demo, MoBA read 5% of the text and found the block with the fact 41% of the time, against 6% for random picks. A sliding window with the same budget could only guess.
 6. **The weak part is the block summary.** A mean of keys blurs the one key that a query needs. With the same budget, blocks of 4 tokens found the fact 97% of the time, and blocks of 16 found it 41% of the time. Some newer designs learn the block summary instead ([Landmark Attention](https://arxiv.org/abs/2305.16300)). Others keep a few layers dense, as the MoBA paper did.
 7. **A selector without its own training signal can get stuck.** The block choice has no gradient. The model learns to match keys only in blocks that it already reads, and it reads the right block only after it matches keys. Trained from scratch on the needle puzzle, MoBA got stuck at 17%. A trained dense model that was switched to MoBA worked. Real systems start from a dense model, or give the selector its own training signal, as DeepSeek's sparse attention does.
