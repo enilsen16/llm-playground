@@ -134,7 +134,7 @@ class GPTConfig:
     moba_block_size: int = 64 # tokens per key block
     moba_topk: int = 8 # key blocks each query reads, including its own
     moba_impl: str = 'auto' # 'auto', 'flex' or 'dense_mask' (see moba.py)
-    moba_gating: str = 'token' # 'token' (paper) or 'tile' (shared per block, fast with flex)
+    moba_gating: str = 'token' # 'token' (paper), 'tile' (shared per block, fast) or 'recent' (sliding window of blocks)
 
 class GPT(nn.Module):
 

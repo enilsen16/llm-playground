@@ -60,7 +60,7 @@ attn = 'dense' # 'dense' or 'moba'
 moba_block_size = 64
 moba_topk = 8
 moba_impl = 'auto' # 'auto' (flex on CUDA, dense_mask elsewhere), 'flex' or 'dense_mask'
-moba_gating = 'token' # 'token' (paper) or 'tile' (one choice per block; only this is fast with flex)
+moba_gating = 'token' # 'token' (paper), 'tile' (one choice per block, fast) or 'recent' (sliding window of blocks)
 # adamw optimizer
 learning_rate = 6e-4 # max learning rate
 max_iters = 600000 # total number of training iterations

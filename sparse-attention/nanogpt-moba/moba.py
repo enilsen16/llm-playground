@@ -8,15 +8,18 @@ is always picked (with a causal mask inside it), future blocks never are.
 
 Paper: https://arxiv.org/abs/2502.13189   Reference code: https://github.com/MoonshotAI/MoBA
 
-Two gating modes:
+Three gating modes:
 - 'token' (the paper): every query picks its own blocks. Faithful, but neighboring
   queries pick different blocks, so a tiled kernel ends up running almost every tile.
 - 'tile': all queries in a block share one choice, scored with the mean query of the
   previous block so no query sees the future. The kernel then runs only the picked
   tiles, which is what makes it fast. This is our variant, not the paper's method.
+- 'recent': no choice at all. Each block reads itself and the topk-1 blocks just before
+  it, a sliding window of blocks. It is the baseline that shows what the choice adds,
+  with the same kernel and the same number of tokens read.
 
 Three implementations compute the same thing:
-- 'gather' ('tile' gating only): copies out the key blocks each query block picked and
+- 'gather' ('tile' and 'recent' gating only): copies out the key blocks each query block picked and
   runs ordinary attention on them. Plain PyTorch, so it trains on any device (CUDA, MPS,
   CPU) and does only the sparse work: O(T * topk * block_size) time and memory.
 - 'dense_mask': builds a (T, T) boolean mask and calls SDPA. Simple and runs anywhere,
@@ -25,7 +28,7 @@ Three implementations compute the same thing:
   It only saves time and memory under torch.compile on CUDA. Eager mode (CPU, MPS,
   compile=False) falls back to an unfused kernel that materializes all scores, and
   PyTorch has no flex backward pass on CPU or MPS, so training there needs 'dense_mask'.
-'auto' picks 'gather' for 'tile' gating, else 'flex' on CUDA and 'dense_mask' elsewhere.
+'auto' picks 'gather' for 'tile' and 'recent' gating, else 'flex' on CUDA and 'dense_mask' elsewhere.
 """
 
 import warnings
@@ -65,6 +68,8 @@ def apply_rope(x, cos, sin):
 # -----------------------------------------------------------------------------
 # gate
 
+BLOCK_GATINGS = ('tile', 'recent')  # all queries in a block share one choice
+
 def _pad_to_blocks(x, block_size):
     T = x.size(-2)
     pad = (-T) % block_size
@@ -81,6 +86,11 @@ def moba_select(q, k, block_size, topk, gating='token', per_block=False):
     """
     B, H, T, D = q.shape
     nb = (T + block_size - 1) // block_size
+    if gating == 'recent':
+        # Score each block by its index, so top-k keeps the most recent earlier blocks.
+        q_block = torch.arange(nb, device=q.device)
+        scores = q_block.float().expand(B, H, nb, nb).clone()
+        return _top_blocks(scores, q_block, topk, gating, block_size, T, per_block)
     # Mean-pooled key per block. A partial last block only ever serves as the
     # "own block" of its queries, which is forced, so padding it is harmless.
     kc = _pad_to_blocks(k, block_size).view(B, H, nb, block_size, D).float().mean(dim=3)
@@ -96,8 +106,12 @@ def moba_select(q, k, block_size, topk, gating='token', per_block=False):
     else:
         raise ValueError(f"unknown moba gating {gating!r}")
     scores = gate_q @ kc.transpose(-2, -1)
+    return _top_blocks(scores, q_block, topk, gating, block_size, T, per_block)
 
-    blk = torch.arange(nb, device=q.device)
+
+def _top_blocks(scores, q_block, topk, gating, block_size, T, per_block):
+    nb = scores.size(-1)
+    blk = torch.arange(nb, device=scores.device)
     future = blk[None, :] > q_block[:, None]
     own = blk[None, :] == q_block[:, None]
     scores = scores.masked_fill(future, float('-inf')).masked_fill(own, float('inf'))
@@ -107,7 +121,7 @@ def moba_select(q, k, block_size, topk, gating='token', per_block=False):
     sel = torch.zeros_like(scores, dtype=torch.bool)
     # Early queries have fewer than k candidate blocks; topk then returns -inf picks, drop them.
     sel.scatter_(-1, top_idx, top_val > float('-inf'))
-    if gating == 'tile' and not per_block:
+    if gating in BLOCK_GATINGS and not per_block:
         sel = sel.repeat_interleave(block_size, dim=2)[:, :, :T]
     return sel
 
@@ -179,7 +193,7 @@ def _gather_attention(q, k, v, sel_blocks, block_size, topk):
 def resolve_impl(impl, device, gating='token'):
     if impl != 'auto':
         return impl
-    if gating == 'tile':
+    if gating in BLOCK_GATINGS:
         return 'gather'
     return 'flex' if HAS_FLEX and device.type == 'cuda' else 'dense_mask'
 
@@ -188,7 +202,7 @@ def moba_attention(q, k, v, block_size=64, topk=8, impl='auto', gating='token'):
     """Causal MoBA attention on (B, H, T, D) tensors."""
     impl = resolve_impl(impl, q.device, gating)
     if impl == 'gather':
-        assert gating == 'tile', "moba_impl='gather' needs moba_gating='tile'"
+        assert gating in BLOCK_GATINGS, "moba_impl='gather' needs moba_gating='tile' or 'recent'"
         sel_blocks = moba_select(q, k, block_size, topk, gating, per_block=True)
         return _gather_attention(q, k, v, sel_blocks, block_size, topk)
     sel = moba_select(q, k, block_size, topk, gating)

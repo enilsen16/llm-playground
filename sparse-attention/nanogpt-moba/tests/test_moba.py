@@ -13,7 +13,7 @@ from model import GPT, GPTConfig
 
 torch.manual_seed(0)
 B, H, D = 2, 3, 16
-GATINGS = ["token", "tile"]
+GATINGS = ["token", "tile", "recent"]
 
 
 def qkv(T, device='cpu'):
@@ -100,9 +100,21 @@ def test_tile_gating_kernel_runs_only_picked_tiles():
     assert tile_density(q, key, bs, k, 'token') > exact + 0.2
 
 
+@pytest.mark.parametrize("T,bs,k", [(256, 32, 3), (200, 32, 2), (64, 64, 4)])
+def test_recent_gating_reads_own_block_and_the_blocks_just_before(T, bs, k):
+    """Pins the sliding-window baseline: block i reads blocks max(0, i-k+1) .. i, whatever q and k hold."""
+    q, key, _ = qkv(T)
+    sel = moba_select(q, key, bs, k, 'recent', per_block=True)
+    nb = blocks_of(T, bs)
+    i = torch.arange(nb)
+    want = (i[None, :] <= i[:, None]) & (i[:, None] - i[None, :] < k)
+    assert torch.equal(sel, want.expand(B, H, nb, nb))
+
+
 # --- attention ---------------------------------------------------------------
 
-IMPLS = [("dense_mask", "token"), ("flex", "token"), ("dense_mask", "tile"), ("flex", "tile"), ("gather", "tile")]
+IMPLS = [("dense_mask", "token"), ("flex", "token"), ("dense_mask", "tile"), ("flex", "tile"), ("gather", "tile"),
+         ("dense_mask", "recent"), ("gather", "recent")]
 
 
 @pytest.mark.parametrize("impl,gating", IMPLS)

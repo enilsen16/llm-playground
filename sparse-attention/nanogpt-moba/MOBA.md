@@ -23,22 +23,23 @@ The gate still costs O(T² / block_size), so it is not linear. It is much cheape
 | `attn` | `dense`, `moba` | Full causal attention, or MoBA. |
 | `moba_block_size` | int, default 64 | Tokens per key block. |
 | `moba_topk` | int, default 8 | Key blocks per query, including its own block. A query reads at most `topk × block_size` tokens. |
-| `moba_gating` | `token`, `tile` | See [Gating modes](#gating-modes). |
+| `moba_gating` | `token`, `tile`, `recent` | See [Gating modes](#gating-modes). |
 | `moba_impl` | `auto`, `flex`, `dense_mask` | See [Implementations](#implementations). |
 
 ## Gating modes
 
 - `token` is the paper's gate: every query picks its own blocks. The flex kernel runs a 64-query tile against every block that any query in the tile picked. Neighboring queries pick different blocks, so the kernel runs 97–100% of the tiles and gives no speed-up. That share was measured on a trained 4-layer model at 1K context with top-4 of 16 blocks.
 - `tile` is this fork's variant: all queries in a block share one choice. The gate scores that choice with the mean query of the *previous* block, so no query sees the future. The kernels then run only the picked blocks. The training configs use `tile`.
+- `recent` is a baseline with no choice: each block reads itself and the `topk - 1` blocks just before it, a sliding window of blocks. It uses the same kernel and reads the same number of tokens as `tile`, so the gap between the two is what the picking adds.
 
 Compare both modes if you want to know what the shared choice costs in quality.
 
 ## Implementations
 
-- `gather` (`tile` gating only) copies out the key blocks that each query block picked, then runs ordinary attention over them. It is plain PyTorch, so it trains on any device: CUDA, Apple GPU (MPS) or CPU. Time and memory are O(T × topk × block_size). This is the path to use on a Mac.
+- `gather` (`tile` and `recent` gating only) copies out the key blocks that each query block picked, then runs ordinary attention over them. It is plain PyTorch, so it trains on any device: CUDA, Apple GPU (MPS) or CPU. Time and memory are O(T × topk × block_size). This is the path to use on a Mac.
 - `flex` uses PyTorch FlexAttention with a `BlockMask`, so the kernel does not compute skipped tiles. It is fast only under `torch.compile` on CUDA. Without compile, it falls back to an unfused kernel that stores all scores. PyTorch has no FlexAttention backward pass on CPU or MPS.
 - `dense_mask` builds a (T, T) mask and calls PyTorch SDPA. It runs on any device but uses O(T²) memory, so it is only a correctness reference.
-- `auto` picks `gather` for `tile` gating. For `token` gating, it picks `flex` on CUDA and `dense_mask` on other devices.
+- `auto` picks `gather` for `tile` and `recent` gating. For `token` gating, it picks `flex` on CUDA and `dense_mask` on other devices.
 
 ## Quick start on a laptop
 
@@ -68,6 +69,7 @@ Dense attention can't train at 16K on an Apple GPU, so the Mac experiment is sma
 .venv/bin/python data/pg19/prepare.py --shards 1                 # 126M tokens
 .venv/bin/python train.py config/mac_pg19_dense.py               # 8K context
 .venv/bin/python train.py config/mac_pg19_moba.py                # 8K context, top-8 of 128 blocks
+.venv/bin/python train.py config/mac_pg19_window.py              # 8K context, the 8 most recent blocks
 .venv/bin/python train.py config/mac_pg19_moba.py --block_size=32768 --gradient_accumulation_steps=2 --out_dir=out-mac-moba-32k
 .venv/bin/python eval_long.py --out_dir=out-mac-dense --lengths=1024,4096,8192
 .venv/bin/python eval_long.py --out_dir=out-mac-moba --lengths=1024,4096,8192
