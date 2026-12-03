@@ -71,6 +71,26 @@ The gaps are small: 0.027 between MoBA and the window, and 0.06 between dense an
 
 The results support two conclusions. First, reading 512 of 8K tokens cost no quality against dense. Second, MoBA's picks gave no measurable benefit over the most recent blocks, so the run could not test the block selection. The gaps are also not long-context effects, because they are the same in the first 128 tokens. Passkey retrieval is 0% for all three. To see the picks help, see the needle demo.
 
+#### Tokens that only far context can predict
+
+Average loss hides long-range use, because most tokens can be predicted from the last few sentences. [`eval_far.py`](nanogpt-moba/eval_far.py) sorts each target token by where it last appeared in the context. A "far repeat" appeared earlier, but only more than 512 tokens back, for example a name that comes back. The window can never see the earlier copy. Dense can always see it. Mean loss per token, on 200 samples of 8K tokens:
+
+| Tokens | Share | Dense | MoBA | Window |
+|---|---|---|---|---|
+| New (not earlier in the context) | 25% | 6.969 | 6.914 | 6.875 |
+| Near repeat (in the last 512 tokens) | 60% | 2.795 | 2.773 | 2.745 |
+| Far repeat (only more than 512 tokens back) | 15% | 5.428 | 5.391 | 5.368 |
+
+Difference from the window, with two standard errors over the samples:
+
+| Tokens | Dense | MoBA |
+|---|---|---|
+| New | +0.095 ± 0.004 | +0.040 ± 0.006 |
+| Near repeat | +0.050 ± 0.003 | +0.028 ± 0.003 |
+| Far repeat | +0.060 ± 0.004 | +0.023 ± 0.005 |
+
+Dense is worse than the window also on far repeats, where only dense can see the earlier copy. So these models did not learn to use distant text, and MoBA's picks had nothing useful to bring in. The largest gap is on new tokens, where no context can help. So the gaps come from the quality of each trained model, not from what each model reads. The error bars cover only the choice of samples. They do not cover the run-to-run noise of training.
+
 ### Needle demo
 
 Four facts ("k7 is v2") hide in 1024 tokens of random noise, and the model is asked each key. Layer 1 reads only its own 16-token block in every model. Layer 2 differs. Results from one run, on 512 new puzzles:
@@ -112,7 +132,7 @@ The last layer picked the block with the pair only 26% of the time, which is wor
 1. **The cost of attention is the bottleneck for long context.** If you double the text, dense attention does four times the work.
 2. **The idea is simple, but a fast kernel is difficult.** The paper's gate, where each token picks its own blocks, made a tiled GPU kernel compute almost every tile. Speed came only when each block shared one choice. This fork scores that choice with the previous block's mean query, so nothing sees the future.
 3. **The speed-up is real, also on a laptop, and it costs no quality.** At 8K, MoBA was 1.7× faster than dense per training step, and it trained at 32K, where dense could not run. On PG-19 books, MoBA matched dense (val loss 4.254 against 4.287) while it read 1/16 of the context. A plain sliding window with the same budget was as good (4.227, a tie within run-to-run noise).
-4. **A test shows only what it puts at stake.** In the PG-19 run, neither model used more than about 512 tokens of context, and MoBA reads 512 tokens. So the skipped text cost nothing, and the run could not test the block selection. The sliding-window baseline confirmed this: it was as good as both. A good test needs a task where reading the wrong text fails, and a baseline that shows the failure, such as a sliding window with the same budget.
+4. **A test shows only what it puts at stake.** In the PG-19 run, neither model used more than about 512 tokens of context, and MoBA reads 512 tokens. So the skipped text cost nothing, and the run could not test the block selection. The sliding-window baseline confirmed this: it was as good as both, also on the tokens that only far context can predict. A good test needs a task where reading the wrong text fails, and a baseline that shows the failure, such as a sliding window with the same budget.
 5. **The selection works.** In the needle demo, MoBA read 5% of the text and found the block with the fact 41% of the time, against 6% for random picks. A sliding window with the same budget could only guess.
 6. **The weak part is the block summary.** A mean of keys blurs the one key that a query needs. With the same budget, blocks of 4 tokens found the fact 97% of the time, and blocks of 16 found it 41% of the time. Some newer designs learn the block summary instead ([Landmark Attention](https://arxiv.org/abs/2305.16300)). Others keep a few layers dense, as the MoBA paper did.
 7. **A selector without its own training signal can get stuck.** The block choice has no gradient. The model learns to match keys only in blocks that it already reads, and it reads the right block only after it matches keys. Trained from scratch on the needle puzzle, MoBA got stuck at 17%. A trained dense model that was switched to MoBA worked. Real systems start from a dense model, or give the selector its own training signal, as DeepSeek's sparse attention does.

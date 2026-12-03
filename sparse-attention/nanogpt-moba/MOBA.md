@@ -73,6 +73,7 @@ Dense attention can't train at 16K on an Apple GPU, so the Mac experiment is sma
 .venv/bin/python train.py config/mac_pg19_moba.py --block_size=32768 --gradient_accumulation_steps=2 --out_dir=out-mac-moba-32k
 .venv/bin/python eval_long.py --out_dir=out-mac-dense --lengths=1024,4096,8192
 .venv/bin/python eval_long.py --out_dir=out-mac-moba --lengths=1024,4096,8192
+.venv/bin/python eval_far.py --out_dirs=out-mac-dense,out-mac-moba,out-mac-window   # loss on tokens only far context can predict
 ```
 
 Measured on an M5 Max (128 GB), float32. Each training step is 65K tokens:
