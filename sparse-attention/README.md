@@ -8,6 +8,7 @@ These are small experiments to learn how sparse attention makes long context che
 |---|---|
 | [`nanogpt-moba/`](nanogpt-moba/) | A fork of [nanoGPT](https://github.com/karpathy/nanoGPT) with MoBA sparse attention, rotary positions, PG-19 book data, benchmarks and tests. See [`nanogpt-moba/MOBA.md`](nanogpt-moba/MOBA.md). |
 | [`demos/moba_demo.py`](demos/moba_demo.py) | A demo in one file (about 4 minutes): a tiny model solves a recall puzzle with MoBA. The demo prints which blocks the model picked. |
+| [`demos/needle_demo.py`](demos/needle_demo.py) | A demo in one file (about 2 minutes): facts hide in 1024 tokens of noise. Dense, a sliding window and MoBA try to find them. The demo prints which blocks MoBA read, and how block size changes what it finds. |
 | [`notes/subquadratic.md`](notes/subquadratic.md) | Notes on Subquadratic's SubQ Savant model: how its sparse attention works, the third-party benchmark, the cost, and related methods. |
 
 ## How MoBA works
@@ -47,6 +48,40 @@ One attention layer, forward and backward, 12 heads, top-16 of 64-token blocks:
 
 The MoBA cost grows linearly, and the dense cost grows with the square of the context. Below about 8K, MoBA is slower, because copying the picked blocks has a fixed cost.
 
+### PG-19 books, 8K context
+
+The same 30M-parameter model, trained for 1500 steps (98M tokens) on one PG-19 shard. One run of each:
+
+| Attention | Final val loss |
+|---|---|
+| Dense | 4.287 |
+| MoBA (top-8 of 64-token blocks, 512 tokens read per query) | 4.254 |
+
+MoBA was ahead by about the same amount at every checkpoint and at every position in the text, also in the first 128 tokens, where both models see the same context. So the gap is not a long-context effect. Neither model improves after about 512 tokens of context, and passkey retrieval is 0% for both. At this size, the test shows that MoBA costs no quality. It cannot show a long-context benefit.
+
+### Needle demo
+
+Four facts ("k7 is v2") hide in 1024 tokens of random noise, and the model is asked each key. Layer 1 reads only its own 16-token block in every model. Layer 2 differs. Results from one run, on 512 new puzzles:
+
+| Layer 2 | Right answers |
+|---|---|
+| Dense (reads everything) | 98% |
+| Window (last 48 tokens only) | 8% (chance is 6%) |
+| MoBA, trained from scratch | 17% |
+| Dense model, switched to MoBA (reads 48 of 1024 tokens) | 42% |
+| The same, with random block picks | 10% |
+
+The switched model read the block with the fact 41% of the time, against about 6% for random picks. With the same 48-token budget, smaller blocks give sharper summaries:
+
+| Block size × blocks read | Right answers | Read the fact's block |
+|---|---|---|
+| 4 × 12 | 98% | 97% |
+| 8 × 6 | 79% | 79% |
+| 16 × 3 | 42% | 41% |
+| 32 × 2 | 28% | 26% |
+
+MoBA trained from scratch gets stuck because its block choice has no gradient. It learns to match keys only in blocks that it already reads, and it reads the right block only after it matches keys. In this puzzle, the only clue is one exact key in pure noise, which is the worst case for this problem. The MoBA paper trained models from scratch on real text and matched full attention.
+
 ### Tiny recall demo
 
 The model reads 40 pairs ("k25 v33"), then answers questions ("k25 ?"). The text is 96 tokens in 12 blocks of 8, and MoBA reads its own block plus 1 picked block. Results from one run, on 512 new puzzles:
@@ -75,6 +110,7 @@ The last layer picked the block with the pair only 26% of the time, which is wor
 ```sh
 # the demo (needs uv)
 uv run demos/moba_demo.py          # from this folder
+uv run demos/needle_demo.py
 
 # the fork
 cd nanogpt-moba
@@ -87,7 +123,6 @@ uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python torch nu
 
 ## Status
 
-- The 8K dense-versus-MoBA PG-19 training runs have not run yet.
 - The CUDA FlexAttention path is written and tested on CPU, but it has not run on a GPU.
 
 ## Credits
