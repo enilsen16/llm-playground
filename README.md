@@ -25,3 +25,4 @@ uv run attention_demo.py
 | [`loop-transformer/`](loop-transformer/) | Run a block of layers twice |
 | [`reversal-curse/`](reversal-curse/) | Teach "A is B", test "B is A" |
 | [`sparse-attention/`](sparse-attention/) | How sparse attention (MoBA) makes long context cheaper: a nanoGPT fork, a tiny recall demo, and notes on Subquadratic's SubQ model |
+| [`gradient-descent/`](gradient-descent/) | How training sets a weight: loss, slope, learning rate, by hand |
