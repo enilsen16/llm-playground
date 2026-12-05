@@ -10,6 +10,8 @@ With a learning rate of 0.1, the weight goes from 1 to 2.9999 in six steps and t
 
 ## Run
 
+`smallest.py` is the same idea in 12 lines, with nothing else around it.
+
 ```sh
 uv run gradient_descent_demo.py
 ```
