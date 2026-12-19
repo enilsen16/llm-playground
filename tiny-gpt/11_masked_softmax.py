@@ -15,10 +15,16 @@ def show(title, raw):
     shares = raw.softmax(dim=-1)
     summary = shares @ features
     print(f"\n{title}")
-    print("Position        t        r        a")
-    for label, row in [("Score", raw[1]), ("Share", shares[1])]:
-        fmt = "8.1%" if label == "Share" else "8g"
-        print(f"{label:<8}" + " ".join(format(x, fmt) for x in row.tolist()))
+    # Show the middle step for these small example scores.
+    amounts = raw[1].exp()
+    total = amounts.sum()
+    torch.testing.assert_close(amounts / total, shares[1])
+    print("                 t        r        a")
+    print("Score    " + " ".join(f"{v:8g}" for v in raw[1]))
+    print("e^score  " + " ".join(f"{v:8.2f}" for v in amounts))
+    print("Total = " + " + ".join(f"{v:.2f}" for v in amounts) + f" = {total:.2f}")
+    for letter, amount, share in zip("tra", amounts, shares[1]):
+        print(f"  {letter} gets {amount:.2f} / {total:.2f} = {share:.1%}")
     a, b = summary[1]
     print(f"Summary at r = [{a:.2f}, {b:.2f}]")
     return shares
