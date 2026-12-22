@@ -6,6 +6,7 @@
 
 Run on Apple silicon from llm-playground/:
     uv run support-bot/02c_document_cache.py
+    uv run support-bot/02c_document_cache.py --trace-return
 
 Compares three prefill paths on fictional Pinewhistle Pennants shop documents:
   1. full   : full causal prefill over [prefix, doc_0, ..., doc_5, question]
@@ -721,6 +722,55 @@ def show_attention_evidence(tokenizer, all_doc_ids, doc_starts, title_by_doc, qi
         )
 
 
+def trace_return(model, tokenizer, prefix_kv, doc_kvs, ids, lengths, boundary, pct):
+    """Keep the question and documents fixed. Change only which KV rows get rebuilt."""
+    qid, _, question, expected = next(q for q in QUESTIONS if q[0] == "X6")
+    query = encode_question(tokenizer, question)
+    stops = set(tokenizer.eos_token_ids)
+    joined, starts, n_ctx = splice_document_caches(model, prefix_kv, doc_kvs)
+    assert n_ctx == len(ids)
+    scores = probe_question_attention(model, joined, query)
+    selected, info = select_repair_positions(scores, starts, lengths, boundary, pct)
+    blocks = info["chosen_blocks"]
+    show_attention_evidence(tokenizer, ids, starts, [title for title, _ in build_shop_documents()],
+                            qid, question, info, top_k=len(blocks))
+    print("Rank by average attention per token, summed over layers, heads and query positions.")
+    print(f"Selected {info['boundary_rows']} opening positions + {info['attn_rows']} by attention"
+          f" = {len(selected)} of {info['later_rows']} later positions.")
+    print("Every trial starts with the same saved KV. No passage is deleted or replaced.")
+    print(f"Expected answer: {expected} days. P({expected[0]}) is the chance of starting with that digit.")
+    digit = tokenizer.encode(expected[0], add_special_tokens=False)
+    assert len(digit) == 1
+
+    def trial(label, positions):
+        first, logits, kv = recompute_selected_and_query(model, ids, query, joined, sorted(positions))
+        answer = greedy_decode(model, tokenizer, first, kv_list_to_prompt_cache(kv), stops)
+        probability = mx.softmax(logits)[digit[0]].item()
+        print(f"{label:24} {len(positions):4} rows | P({expected[0]}) {probability:8.3%} | answer {answer!r}")
+        return answer
+
+    picked = set(selected)
+    by_attention = {pos for _, _, start, end in blocks for pos in range(start, end)}
+    trial("No recomputation", [])
+    trial("Openings only", picked - by_attention)
+    trial("Attention blocks only", by_attention)
+    baseline = trial("All selected positions", picked)
+    # Freeze the ranking. Leaving a block out does not promote another block.
+    changed = []
+    for rank, (_, _, start, end) in enumerate(blocks, 1):
+        answer = trial(f"All except block #{rank}", picked.difference(range(start, end)))
+        if answer != baseline:
+            changed.append((rank, start, end))
+    for rank, (_, _, start, end) in enumerate(blocks, 1):
+        trial(f"Only block #{rank}", range(start, end))
+    if len(changed) > 1:
+        print("Exploratory follow-up using the blocks whose omission changed the answer:",
+              [rank for rank, _, _ in changed])
+        together = {p for _, start, end in changed for p in range(start, end)}
+        trial("Only those blocks", together)
+        trial("All except those blocks", picked - together)
+
+
 def benchmark_speed(model, prefix_kv, doc_kvs, all_doc_ids, doc_lengths, q_ids, boundary_tokens, attn_pct, repeats):
     """Synchronized warm TTFT benchmark with alternating mode order."""
     full_ids = all_doc_ids + q_ids
@@ -752,6 +802,7 @@ def benchmark_speed(model, prefix_kv, doc_kvs, all_doc_ids, doc_lengths, q_ids, 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--trace-return", action="store_true", help="trace X6 and test individual repair blocks")
     parser.add_argument("--boundary", type=int, default=BOUNDARY_TOKENS, help="boundary tokens per later doc")
     parser.add_argument("--attn-pct", type=float, default=ATTN_PCT, help="extra attention budget (% of later doc rows)")
     parser.add_argument("--repeats", type=int, default=REPEATS, help="timed trials per mode after 1 warm-up")
@@ -803,6 +854,11 @@ def main():
         f"docs {[round(m, 1) for m in doc_build_ms]} ms = {prefix_ms + sum(doc_build_ms):.1f} ms total "
         f"({total_kv_bytes / 2**20:.1f} MiB KV)."
     )
+
+    if args.trace_return:
+        trace_return(model, tokenizer, prefix_kv, doc_kvs, all_doc_ids, doc_lengths,
+                     args.boundary, args.attn_pct)
+        return
 
     # --- Correctness checks ---
     verify_correctness(model, tokenizer, prefix_kv, doc_kvs, prefix_ids, doc_ids, all_doc_ids)
