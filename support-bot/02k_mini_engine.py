@@ -2,9 +2,11 @@
 # requires-python = ">=3.11,<3.14"
 # dependencies = ["mlx-lm==0.32.2"]
 # ///
-"""Run uv run support-bot/02k_mini_engine.py --continuous to refill a two-slot batch."""
+"""Run uv run support-bot/02k_mini_engine.py --chunked to interleave prefill and decode."""
 import argparse
 from dataclasses import dataclass
+from statistics import median
+from time import perf_counter
 
 import mlx.core as mx
 from mlx_lm import load
@@ -16,15 +18,19 @@ LIMIT = 6
 PRODUCT = "CAP-741"
 
 
-def prompt_ids(tokenizer, product, color="green", *, short=False):
-    instruction = ("Reply with just one lowercase color word. No punctuation or extra text."
-                   if short else "Answer in the format 'It is [color].' Omit quotes.")
+def encode(tokenizer, question, color, extra=""):
     messages = [
-        {"role": "system", "content": f"Shop catalog: CAP-714 is red. CAP-741 is {color}."},
-        {"role": "user", "content": f"What color is {product}? {instruction}"},
+        {"role": "system", "content": f"Shop catalog: {extra}CAP-714 is red. CAP-741 is {color}."},
+        {"role": "user", "content": question},
     ]
     text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
     return tokenizer.encode(text, add_special_tokens=False)
+
+
+def prompt_ids(tokenizer, product, color="green", *, short=False, extra=""):
+    instruction = ("Reply with just one lowercase color word. No punctuation or extra text."
+                   if short else "Answer in the format 'It is [color].' Omit quotes.")
+    return encode(tokenizer, f"What color is {product}? {instruction}", color, extra)
 
 
 @dataclass(frozen=True)
@@ -71,10 +77,12 @@ class Batch:
             layer.extend(incoming)
 
 
-def generate_batch(model, prompts, stops, limit, *, capacity=None):
+def generate_batch(model, prompts, stops, limit, *, capacity=None, chunk=None, on_chunk=None):
     """Prefill waiting requests in free slots, then decode active rows together."""
-    if len({len(p) for p in prompts}) != 1 or not prompts[0]:
-        raise ValueError("Use nonempty prompts of equal length for this batch.")
+    if not prompts or not all(prompts):
+        raise ValueError("Use nonempty prompts.")
+    if chunk is not None and chunk < 1:
+        raise ValueError("Chunk size must be positive.")
     if capacity is None:
         capacity = len(prompts)
     if capacity < 1:
@@ -83,15 +91,32 @@ def generate_batch(model, prompts, stops, limit, *, capacity=None):
         return
     remaining = [limit] * len(prompts)
     waiting = 0
-    active = None
-    while active is not None or waiting < len(prompts):
+    active = pending = None
+    while active or pending or waiting < len(prompts):
         free = capacity - (len(active.owners) if active else 0)
-        if free and waiting < len(prompts):
+        if pending is None and free and waiting < len(prompts):
             end = min(waiting + free, len(prompts))
             owners = list(range(waiting, end))
-            batch = Batch(owners, mx.array(prompts[waiting:end]),
-                          [BatchKVCache([0] * len(owners)) for _ in model.layers])
+            incoming = prompts[waiting:end]
+            if len({len(p) for p in incoming}) != 1:
+                raise ValueError("Prompts admitted together must have equal lengths.")
+            pending = Batch(owners, mx.array(incoming),
+                            [BatchKVCache([0] * len(owners)) for _ in model.layers])
             waiting = end
+
+        # An unfinished prompt updates its own KV rows without picking a reply token.
+        if pending and chunk and pending.inputs.shape[1] > chunk:
+            model(pending.inputs[:, :chunk], cache=pending.cache)
+            mx.eval([layer.keys_and_values() for layer in pending.cache])
+            pending.inputs = pending.inputs[:, chunk:]
+            if on_chunk:
+                on_chunk(pending.owners, pending.cache[0].size())
+            if not active:
+                continue
+            # Give the other customers one decode turn before the next chunk.
+            batch, active = active, None
+        elif pending:
+            batch, pending = pending, None
         else:
             batch, active = active, None
 
@@ -159,6 +184,70 @@ def compare_compaction(model, tokenizer, limit, *, continuous=False):
     for name, reply in zip(names, replies, strict=True):
         print(name, "received", repr(tokenizer.decode(reply)))
     print("Each request matched its solo run at every step.")
+
+
+def compare_chunks(model, tokenizer, chunk=128, trials=5):
+    extra = "".join(f"HAT-{100+i} is white.\n" for i in range(128))
+    prompts = [
+        prompt_ids(tokenizer, "CAP-741", short=True),
+        encode(tokenizer, "Repeat exactly: Fold the blue scarf in half, wrap it in "
+               "tissue paper, and put it in the box.", "blue"),
+        prompt_ids(tokenizer, "CAP-741", "yellow", extra=extra),
+    ]
+    stops, limit = tokenizer.eos_token_ids, 48
+    reference = [list(generate(model, p, stops, limit)) for p in prompts]
+    for name, prompt, trace in zip(("Maya", "Leo", "Cleo"), prompts, reference, strict=True):
+        assert trace[-1].stop, "Increase the output limit."
+        print(name, len(prompt), "input tokens:", tokenizer.decode([s.token for s in trace[:-1]]))
+
+    def run(size):
+        progress, seen, times = [], [0, 0, 0], [[], [], []]
+
+        def record(owners, offset):
+            if 2 in owners:
+                progress.append((offset, len(times[1])))
+
+        stream = generate_batch(model, prompts, stops, limit, capacity=2,
+                                chunk=size, on_chunk=record)
+        mx.synchronize()
+        for steps, _ in stream:
+            now = perf_counter()
+            for step in steps:
+                r = step.request_id
+                ref = reference[r][seen[r]]
+                assert (step.token, step.stop) == (ref.token, ref.stop)
+                assert step.cached_positions == ref.input_length
+                if r == 2 and seen[r] == 0:
+                    record([2], step.cached_positions)
+                seen[r] += 1
+                if not step.stop:
+                    times[r].append(now)
+        assert seen == list(map(len, reference))
+        n = len(prompts[2])
+        width = size or n
+        assert [p for p, _ in progress] == [*range(width, n, width), n]
+        # Maya and Leo start together. Cleo enters when Maya stops.
+        admitted = len(reference[0])
+        assert [count for _, count in progress] == [
+            min(admitted + i, len(times[1])) for i in range(len(progress))
+        ], "Leo missed a turn between chunks"
+        leo = times[1][admitted - 1:]
+        gap = max(b - a for a, b in zip(leo, leo[1:]))
+        first = times[2][0] - leo[0]
+        return gap * 1000, first * 1000, progress
+
+    runs = {None: [], chunk: []}
+    for trial in range(trials + 1):
+        for size in ((None, chunk) if trial % 2 == 0 else (chunk, None)):
+            result = run(size)
+            if trial:  # Warm each schedule once before recording timings.
+                runs[size].append(result)
+    print(f"All decisions matched solo runs. Medians of {trials} trials from Cleo's admission.")
+    for size, samples in runs.items():
+        gaps, waits, traces = zip(*samples)
+        print("Chunk size:", size or "whole prompt")
+        print("(Cleo positions cached, Leo tokens shown):", traces[0])
+        print(f"Leo's longest gap {median(gaps):.1f} ms | Cleo's first token {median(waits):.1f} ms")
 
 
 def compare_batch(model, tokenizer, limit):
@@ -237,10 +326,15 @@ def main():
     modes.add_argument("--batch", action="store_true", help="check two independent catalog rows")
     modes.add_argument("--compact", action="store_true", help="remove a finished request mid-batch")
     modes.add_argument("--continuous", action="store_true", help="admit Cleo while Leo is active")
+    modes.add_argument("--chunked", action="store_true", help="give Leo turns during Cleo's prefill")
     args = parser.parse_args()
     if LIMIT < 1:
         raise ValueError("Choose a positive output limit.")
     model, tokenizer = load(MODEL)
+    if args.chunked:
+        print(MODEL, mx.default_device())
+        compare_chunks(model, tokenizer)
+        return
     if args.compact or args.continuous:
         print(MODEL, mx.default_device())
         compare_compaction(model, tokenizer, LIMIT, continuous=args.continuous)
