@@ -278,6 +278,50 @@ def compare_batch(model, tokenizer, limit):
           f"{maya_scores[0].size:,} scores identical at each step.")
 
 
+def walkthrough(model, tokenizer):
+    """Pause between processing and picking. Use only these two fictional chats."""
+    prompts = [prompt_ids(tokenizer, "CAP-741", color) for color in ("green", "blue")]
+    stops = tokenizer.eos_token_ids
+    references = [[s.token for s in generate(model, p, stops, 10)] for p in prompts]
+    assert references[0][:2] == references[1][:2]
+    assert references[0][2] != references[1][2]
+
+    for source, name in ((1, "Leo"), (0, "Maya")):
+        print(f"\nLeo's screen. After two picks, keep {name}'s KV row.")
+        batch = Batch([0, 1], mx.array(prompts), [BatchKVCache([0, 0]) for _ in model.layers])
+        visible = []
+        for call, expected in enumerate(references[source], 1):
+            inputs = batch.inputs
+            prior = batch.cache[0].size()
+            scores = model(inputs, cache=batch.cache)[:, -1, :]
+            mx.eval(scores)
+            cached = prior + inputs.shape[1]
+            assert all(layer.size() == cached for layer in batch.cache)
+            label = "prompt" if call == 1 else repr(tokenizer.decode(inputs[-1].tolist()))
+            print(f"Process {label:10} KV positions {prior} -> {cached}")
+            picks = mx.argmax(scores, axis=-1)
+            token = picks[batch.owners.index(1)].item()
+            assert token == expected
+            if token in stops:
+                print(f"Pick <end>       KV positions still {cached}. Stop.")
+                break
+            visible.append(token)
+            print(f"Pick {tokenizer.decode([token])!r:13} KV positions still {cached}."
+                  f" Screen: {tokenizer.decode(visible)!r}")
+            if call == 2:
+                assert visible == references[1][:2]
+                assert picks[0].item() == token
+                # Maya cancels. Keep Leo's ID and pending input in both trials.
+                # In the faulty trial only, intentionally select the wrong KV row.
+                batch.owners = [1]
+                batch.inputs = picks[1:, None]
+                for layer in batch.cache:
+                    layer.filter([source])
+                print(f"Leo moves to row 1 with {name}'s cache, still {cached} positions.")
+            else:
+                batch.inputs = picks[:, None]
+
+
 def compare_cache(model, tokenizer, prompt, limit):
     args = model, prompt, tokenizer.eos_token_ids, limit
     reference = list(generate(*args))
@@ -327,10 +371,14 @@ def main():
     modes.add_argument("--compact", action="store_true", help="remove a finished request mid-batch")
     modes.add_argument("--continuous", action="store_true", help="admit Cleo while Leo is active")
     modes.add_argument("--chunked", action="store_true", help="give Leo turns during Cleo's prefill")
+    modes.add_argument("--walkthrough", action="store_true", help="trace KV timing and a wrong-row example")
     args = parser.parse_args()
     if LIMIT < 1:
         raise ValueError("Choose a positive output limit.")
     model, tokenizer = load(MODEL)
+    if args.walkthrough:
+        walkthrough(model, tokenizer)
+        return
     if args.chunked:
         print(MODEL, mx.default_device())
         compare_chunks(model, tokenizer)
