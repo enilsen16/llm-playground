@@ -2,7 +2,7 @@
 # requires-python = ">=3.11,<3.14"
 # dependencies = ["mlx-lm==0.32.2"]
 # ///
-"""Run uv run support-bot/02k_mini_engine.py with --cache to check KV reuse."""
+"""Run uv run support-bot/02k_mini_engine.py with --cache or --batch."""
 import argparse
 from dataclasses import dataclass
 
@@ -16,9 +16,9 @@ LIMIT = 6
 PRODUCT = "CAP-741"
 
 
-def prompt_ids(tokenizer, product):
+def prompt_ids(tokenizer, product, color="green"):
     messages = [
-        {"role": "system", "content": "Shop catalog: CAP-714 is red. CAP-741 is green."},
+        {"role": "system", "content": f"Shop catalog: CAP-714 is red. CAP-741 is {color}."},
         {"role": "user", "content": f"What color is {product}? Answer in the format "
          "'It is [color].' Omit quotes."},
     ]
@@ -47,19 +47,59 @@ def generate(model, prompt, stops, limit, *, forget=False):
             history.append(token)
 
 
-def generate_cached(model, prompt, stops, limit):
-    """One fresh KV cache per request. Only send positions absent from the cache."""
+def generate_batch(model, prompts, stops, limit):
+    """A fixed batch. Each request keeps its own row in every layer's KV cache."""
+    if len({len(p) for p in prompts}) != 1 or not prompts[0]:
+        raise ValueError("Use nonempty prompts of equal length for this fixed batch.")
     cache = make_prompt_cache(model)
-    inputs = prompt
+    inputs = mx.array(prompts)
     for _ in range(limit):
-        scores = model(mx.array([inputs]), cache=cache)[0, -1, :]
-        token = mx.argmax(scores).item()
+        scores = model(inputs, cache=cache)[:, -1, :]
+        picks = mx.argmax(scores, axis=-1)
+        tokens = picks.tolist()
         positions = cache[0].size()
         assert all(layer.size() == positions for layer in cache)
-        yield Step(len(inputs), token, token in stops, positions)
-        if token in stops:
+        steps = [Step(inputs.shape[1], t, t in stops, positions) for t in tokens]
+        yield steps, scores
+        if all(s.stop for s in steps):
             return
-        inputs = [token]
+        if any(s.stop for s in steps):
+            raise ValueError("This fixed batch needs replies that finish together.")
+        inputs = picks[:, None]  # Send each row's own pick back to that row.
+
+
+def generate_cached(model, prompt, stops, limit):
+    """One request is a batch of one."""
+    for steps, _ in generate_batch(model, [prompt], stops, limit):
+        yield steps[0]
+
+
+def compare_batch(model, tokenizer, limit):
+    stops = tokenizer.eos_token_ids
+    maya_scores = []
+    for trial, leo_color in enumerate(("blue", "yellow")):
+        colors = ("green", leo_color)
+        prompts = [prompt_ids(tokenizer, "CAP-741", color) for color in colors]
+        solo = [list(generate(model, p, stops, limit)) for p in prompts]
+        batch = generate_batch(model, prompts, stops, limit)
+        replies = [[], []]
+        print(f"\nCAP-741 catalogs: Maya green, Leo {leo_color}")
+        print("Call   KV per row   Maya picked   Leo picked")
+        for i, ((steps, scores), a, b) in enumerate(zip(batch, *solo, strict=True)):
+            for step, ref, reply in zip(steps, (a, b), replies, strict=True):
+                assert (step.token, step.stop) == (ref.token, ref.stop), "Solo pick changed"
+                assert step.cached_positions == ref.input_length
+                if not step.stop:
+                    reply.append(step.token)
+            if trial == 0:
+                maya_scores.append(scores[0])
+            else:
+                assert mx.array_equal(maya_scores[i], scores[0]).item(), "Maya's scores changed"
+            picks = ["<end>" if s.stop else repr(tokenizer.decode([s.token])) for s in steps]
+            print(f"{i+1:4} {steps[0].cached_positions:12}   {picks[0]:13} {picks[1]}")
+        print("Maya:", tokenizer.decode(replies[0]), " Leo:", tokenizer.decode(replies[1]))
+    print("All picks matched solo runs. Changing Leo's catalog left Maya's",
+          f"{maya_scores[0].size:,} scores identical at each step.")
 
 
 def compare_cache(model, tokenizer, prompt, limit):
@@ -105,11 +145,17 @@ def trace(model, tokenizer, prompt, *, forget):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cache", action="store_true", help="compare KV reuse with the reference")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--cache", action="store_true", help="compare KV reuse with the reference")
+    modes.add_argument("--batch", action="store_true", help="check two independent catalog rows")
     args = parser.parse_args()
     if LIMIT < 1:
         raise ValueError("Choose a positive output limit.")
     model, tokenizer = load(MODEL)
+    if args.batch:
+        print(MODEL, mx.default_device())
+        compare_batch(model, tokenizer, LIMIT)
+        return
     prompt = prompt_ids(tokenizer, PRODUCT)
     print(MODEL, mx.default_device(), PRODUCT)
     if args.cache:
