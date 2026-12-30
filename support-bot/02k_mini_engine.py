@@ -2,7 +2,7 @@
 # requires-python = ">=3.11,<3.14"
 # dependencies = ["mlx-lm==0.32.2"]
 # ///
-"""Run uv run support-bot/02k_mini_engine.py with --cache, --batch or --compact."""
+"""Run uv run support-bot/02k_mini_engine.py --continuous to refill a two-slot batch."""
 import argparse
 from dataclasses import dataclass
 
@@ -49,32 +49,72 @@ def generate(model, prompt, stops, limit, *, forget=False):
             history.append(token)
 
 
-def generate_batch(model, prompts, stops, limit):
-    """Rows can move. Each request keeps its original ID until it finishes."""
+@dataclass
+class Batch:
+    owners: list[int]
+    inputs: mx.array
+    cache: list[BatchKVCache]
+
+    def keep(self, rows, picks):
+        if len(rows) < len(self.owners):
+            self.owners = [self.owners[row] for row in rows]
+            picks = picks[rows]
+            for layer in self.cache:
+                layer.filter(rows)
+        self.inputs = picks[:, None]
+
+    def join(self, new):
+        # Each row now has exactly one pending token, even at different offsets.
+        self.owners.extend(new.owners)
+        self.inputs = mx.concatenate([self.inputs, new.inputs], axis=0)
+        for layer, incoming in zip(self.cache, new.cache, strict=True):
+            layer.extend(incoming)
+
+
+def generate_batch(model, prompts, stops, limit, *, capacity=None):
+    """Prefill waiting requests in free slots, then decode active rows together."""
     if len({len(p) for p in prompts}) != 1 or not prompts[0]:
         raise ValueError("Use nonempty prompts of equal length for this batch.")
-    owners = list(range(len(prompts)))
-    cache = [BatchKVCache([0] * len(prompts)) for _ in model.layers]
-    inputs = mx.array(prompts)
-    for _ in range(limit):
-        scores = model(inputs, cache=cache)[:, -1, :]
+    if capacity is None:
+        capacity = len(prompts)
+    if capacity < 1:
+        raise ValueError("Capacity must be positive.")
+    if limit < 1:
+        return
+    remaining = [limit] * len(prompts)
+    waiting = 0
+    active = None
+    while active is not None or waiting < len(prompts):
+        free = capacity - (len(active.owners) if active else 0)
+        if free and waiting < len(prompts):
+            end = min(waiting + free, len(prompts))
+            owners = list(range(waiting, end))
+            batch = Batch(owners, mx.array(prompts[waiting:end]),
+                          [BatchKVCache([0] * len(owners)) for _ in model.layers])
+            waiting = end
+        else:
+            batch, active = active, None
+
+        scores = model(batch.inputs, cache=batch.cache)[:, -1, :]
         picks = mx.argmax(scores, axis=-1)
-        tokens = picks.tolist()
-        positions = cache[0].size()
-        assert all(layer.size() == positions for layer in cache)
-        steps = [Step(inputs.shape[1], t, t in stops, positions, owner)
-                 for owner, t in zip(owners, tokens, strict=True)]
+        assert all(layer.size() == batch.cache[0].size() for layer in batch.cache)
+        # Offset counts real positions in each row, excluding MLX's left padding.
+        offsets = batch.cache[0].offset.tolist()
+        steps = [Step(batch.inputs.shape[1], t, t in stops, pos, owner)
+                 for owner, t, pos in zip(batch.owners, picks.tolist(), offsets, strict=True)]
         yield steps, scores
-        keep = [row for row, step in enumerate(steps) if not step.stop]
-        if not keep:
-            return
-        if len(keep) < len(owners):
-            # Use the same old row numbers for IDs, inputs and every KV layer.
-            owners = [owners[row] for row in keep]
-            picks = picks[keep]
-            for layer in cache:
-                layer.filter(keep)
-        inputs = picks[:, None]
+
+        keep = []
+        for row, step in enumerate(steps):
+            remaining[step.request_id] -= 1
+            if not step.stop and remaining[step.request_id] > 0:
+                keep.append(row)
+        if keep:
+            batch.keep(keep, picks)
+            if active is None:
+                active = batch
+            else:
+                active.join(batch)
 
 
 def generate_cached(model, prompt, stops, limit):
@@ -83,29 +123,39 @@ def generate_cached(model, prompt, stops, limit):
         yield steps[0]
 
 
-def compare_compaction(model, tokenizer, limit):
-    names = ("Maya", "Leo")
+def compare_compaction(model, tokenizer, limit, *, continuous=False):
+    names = ["Maya", "Leo"]
     prompts = [prompt_ids(tokenizer, "CAP-741", "green", short=True),
                prompt_ids(tokenizer, "CAP-741", "blue")]
+    if continuous:
+        names.append("Cleo")
+        prompts.append(prompt_ids(tokenizer, "CAP-741", "yellow"))
     stops = tokenizer.eos_token_ids
     solo = [list(generate(model, p, stops, limit)) for p in prompts]
-    replies = [[], []]
-    print("Call   Row   Request   KV positions   Pick")
-    calls = 0
-    for i, (steps, _) in enumerate(generate_batch(model, prompts, stops, limit)):
-        calls += 1
-        active = [r for r, trace in enumerate(solo) if i < len(trace)]
-        assert [s.request_id for s in steps] == active, "Wrong request in batch"
+    replies = [[] for _ in names]
+    seen = [0] * len(names)
+    shared_decode = False
+    print("Call   Row   Request   KV positions   Input       Pick")
+    batch = generate_batch(model, prompts, stops, limit, capacity=2)
+    for call, (steps, _) in enumerate(batch, 1):
+        if continuous and [s.request_id for s in steps] == [1, 2]:
+            shared_decode = True
         for row, step in enumerate(steps, 1):
             owner = step.request_id
-            ref = solo[owner][i]
+            ref = solo[owner][seen[owner]]
+            assert step.input_length == (1 if seen[owner] else len(prompts[owner]))
+            prev = repr(tokenizer.decode(replies[owner][-1:])) if seen[owner] else "prompt"
+            seen[owner] += 1
             assert (step.token, step.stop) == (ref.token, ref.stop), "Solo pick changed"
             assert step.cached_positions == ref.input_length
             if not step.stop:
                 replies[owner].append(step.token)
             pick = "<end>" if step.stop else repr(tokenizer.decode([step.token]))
-            print(f"{i+1:4} {row:5}   {names[owner]:7} {step.cached_positions:12}   {pick}")
-    assert calls == max(map(len, solo))
+            print(f"{call:4} {row:5}   {names[owner]:7} {step.cached_positions:12}   "
+                  f"{prev:11} {pick}")
+    assert seen == list(map(len, solo))
+    if continuous and len(solo[0]) < len(solo[1]) and len(solo[2]) > 1:
+        assert shared_decode, "Cleo should decode alongside Leo"
     for name, reply in zip(names, replies, strict=True):
         print(name, "received", repr(tokenizer.decode(reply)))
     print("Each request matched its solo run at every step.")
@@ -186,13 +236,14 @@ def main():
     modes.add_argument("--cache", action="store_true", help="compare KV reuse with the reference")
     modes.add_argument("--batch", action="store_true", help="check two independent catalog rows")
     modes.add_argument("--compact", action="store_true", help="remove a finished request mid-batch")
+    modes.add_argument("--continuous", action="store_true", help="admit Cleo while Leo is active")
     args = parser.parse_args()
     if LIMIT < 1:
         raise ValueError("Choose a positive output limit.")
     model, tokenizer = load(MODEL)
-    if args.compact:
+    if args.compact or args.continuous:
         print(MODEL, mx.default_device())
-        compare_compaction(model, tokenizer, LIMIT)
+        compare_compaction(model, tokenizer, LIMIT, continuous=args.continuous)
         return
     if args.batch:
         print(MODEL, mx.default_device())
