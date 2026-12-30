@@ -2,13 +2,13 @@
 # requires-python = ">=3.11,<3.14"
 # dependencies = ["mlx-lm==0.32.2"]
 # ///
-"""Run uv run support-bot/02k_mini_engine.py with --cache or --batch."""
+"""Run uv run support-bot/02k_mini_engine.py with --cache, --batch or --compact."""
 import argparse
 from dataclasses import dataclass
 
 import mlx.core as mx
 from mlx_lm import load
-from mlx_lm.models.cache import make_prompt_cache
+from mlx_lm.models.cache import BatchKVCache
 
 MODEL = "mlx-community/Qwen2.5-7B-Instruct-4bit"
 # KNOBS TO BREAK IT: set LIMIT to 2, or ask about CAP-714 instead.
@@ -16,11 +16,12 @@ LIMIT = 6
 PRODUCT = "CAP-741"
 
 
-def prompt_ids(tokenizer, product, color="green"):
+def prompt_ids(tokenizer, product, color="green", *, short=False):
+    instruction = ("Reply with just one lowercase color word. No punctuation or extra text."
+                   if short else "Answer in the format 'It is [color].' Omit quotes.")
     messages = [
         {"role": "system", "content": f"Shop catalog: CAP-714 is red. CAP-741 is {color}."},
-        {"role": "user", "content": f"What color is {product}? Answer in the format "
-         "'It is [color].' Omit quotes."},
+        {"role": "user", "content": f"What color is {product}? {instruction}"},
     ]
     text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
     return tokenizer.encode(text, add_special_tokens=False)
@@ -32,6 +33,7 @@ class Step:
     token: int
     stop: bool
     cached_positions: int = 0
+    request_id: int = 0
 
 
 def generate(model, prompt, stops, limit, *, forget=False):
@@ -48,10 +50,11 @@ def generate(model, prompt, stops, limit, *, forget=False):
 
 
 def generate_batch(model, prompts, stops, limit):
-    """A fixed batch. Each request keeps its own row in every layer's KV cache."""
+    """Rows can move. Each request keeps its original ID until it finishes."""
     if len({len(p) for p in prompts}) != 1 or not prompts[0]:
-        raise ValueError("Use nonempty prompts of equal length for this fixed batch.")
-    cache = make_prompt_cache(model)
+        raise ValueError("Use nonempty prompts of equal length for this batch.")
+    owners = list(range(len(prompts)))
+    cache = [BatchKVCache([0] * len(prompts)) for _ in model.layers]
     inputs = mx.array(prompts)
     for _ in range(limit):
         scores = model(inputs, cache=cache)[:, -1, :]
@@ -59,19 +62,53 @@ def generate_batch(model, prompts, stops, limit):
         tokens = picks.tolist()
         positions = cache[0].size()
         assert all(layer.size() == positions for layer in cache)
-        steps = [Step(inputs.shape[1], t, t in stops, positions) for t in tokens]
+        steps = [Step(inputs.shape[1], t, t in stops, positions, owner)
+                 for owner, t in zip(owners, tokens, strict=True)]
         yield steps, scores
-        if all(s.stop for s in steps):
+        keep = [row for row, step in enumerate(steps) if not step.stop]
+        if not keep:
             return
-        if any(s.stop for s in steps):
-            raise ValueError("This fixed batch needs replies that finish together.")
-        inputs = picks[:, None]  # Send each row's own pick back to that row.
+        if len(keep) < len(owners):
+            # Use the same old row numbers for IDs, inputs and every KV layer.
+            owners = [owners[row] for row in keep]
+            picks = picks[keep]
+            for layer in cache:
+                layer.filter(keep)
+        inputs = picks[:, None]
 
 
 def generate_cached(model, prompt, stops, limit):
     """One request is a batch of one."""
     for steps, _ in generate_batch(model, [prompt], stops, limit):
         yield steps[0]
+
+
+def compare_compaction(model, tokenizer, limit):
+    names = ("Maya", "Leo")
+    prompts = [prompt_ids(tokenizer, "CAP-741", "green", short=True),
+               prompt_ids(tokenizer, "CAP-741", "blue")]
+    stops = tokenizer.eos_token_ids
+    solo = [list(generate(model, p, stops, limit)) for p in prompts]
+    replies = [[], []]
+    print("Call   Row   Request   KV positions   Pick")
+    calls = 0
+    for i, (steps, _) in enumerate(generate_batch(model, prompts, stops, limit)):
+        calls += 1
+        active = [r for r, trace in enumerate(solo) if i < len(trace)]
+        assert [s.request_id for s in steps] == active, "Wrong request in batch"
+        for row, step in enumerate(steps, 1):
+            owner = step.request_id
+            ref = solo[owner][i]
+            assert (step.token, step.stop) == (ref.token, ref.stop), "Solo pick changed"
+            assert step.cached_positions == ref.input_length
+            if not step.stop:
+                replies[owner].append(step.token)
+            pick = "<end>" if step.stop else repr(tokenizer.decode([step.token]))
+            print(f"{i+1:4} {row:5}   {names[owner]:7} {step.cached_positions:12}   {pick}")
+    assert calls == max(map(len, solo))
+    for name, reply in zip(names, replies, strict=True):
+        print(name, "received", repr(tokenizer.decode(reply)))
+    print("Each request matched its solo run at every step.")
 
 
 def compare_batch(model, tokenizer, limit):
@@ -148,10 +185,15 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--cache", action="store_true", help="compare KV reuse with the reference")
     modes.add_argument("--batch", action="store_true", help="check two independent catalog rows")
+    modes.add_argument("--compact", action="store_true", help="remove a finished request mid-batch")
     args = parser.parse_args()
     if LIMIT < 1:
         raise ValueError("Choose a positive output limit.")
     model, tokenizer = load(MODEL)
+    if args.compact:
+        print(MODEL, mx.default_device())
+        compare_compaction(model, tokenizer, LIMIT)
+        return
     if args.batch:
         print(MODEL, mx.default_device())
         compare_batch(model, tokenizer, LIMIT)
